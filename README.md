@@ -111,13 +111,14 @@ audio-trim/
 
 ---
 
-## ML coursework (standalone)
+## Trained repair models
 
-`ml/` is a separate instruction-understanding project: it learns to map a
-natural-language editing instruction to an operation, target, and amount. It
-has its own dataset, training scripts, evaluation, and demo, and it does **not**
-import or modify the app. Audelle integration comes later, on a branch, after
-the ML submission. Start at [`ml/README.md`](ml/README.md).
+The "fix my recording" research track now ships inside the product. Three small
+CPU models — diagnoser, denoiser and declipper — live in `server/ml/repair/`,
+with their checkpoints in `server/ml/models/repair/`. They are exposed as
+`POST /api/ml/diagnose` and `POST /api/ml/repair`. The `/features/clean` page
+uses them when a backend is configured and the user switches on "Trained
+models"; otherwise it repairs locally with DSP.
 
 ---
 

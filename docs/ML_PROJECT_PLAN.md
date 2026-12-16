@@ -1,9 +1,17 @@
 # ML project plan — "Fix my recording"
 
+> **Status: completed and integrated.** The training project has been removed
+> from the repository. The three shipped models and their inference code now
+> live in `server/ml/repair/` (checkpoints in `server/ml/models/repair/`) and
+> are served by `POST /api/ml/diagnose` and `POST /api/ml/repair`. The
+> `/features/clean` page uses them when the backend is configured and the user
+> opts in, and keeps the local DSP chain as the default. The plan below is kept
+> as the design record.
+
 Final scope. Adds a real ML project to Audelle **without changing the working
-product**. Everything lives in `ml-project/`; the only product surface is one
-audit page under `/features/clean`, which currently runs the signal-processing
-baseline and says so.
+product**. Around that time, all of it lived in `ml-project/`; the only product
+surface was one audit page under `/features/clean`, which ran the
+signal-processing baseline and said so.
 
 ## One line
 
@@ -13,8 +21,8 @@ repairs in Audelle.
 
 ## Guiding rules
 
-- All ML work lives in `ml-project/`. No changes to `server/` or `website/`
-  behaviour until a model passes its evaluation.
+- All ML work lived in `ml-project/`, isolated from the product. `server/` and
+  `website/` behaviour changed only once a model passed its evaluation.
 - The shipped product keeps its local DSP path. ML results are shown as a
   separate, honest comparison.
 - CPU only. Torch threads capped at 4. One heavy job at a time. Training that

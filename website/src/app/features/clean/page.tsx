@@ -10,10 +10,21 @@ import {
   diagnose,
   planClean,
   type CleanDiagnosis,
+  type CleanPlan,
   type CleanResult,
+  type CleanStep,
 } from "@/lib/audio/clean";
 import { decodeFile, durationOf, encodeWav } from "@/lib/audio";
 import type { LocalAudio } from "@/lib/audio/types";
+import {
+  checkRepairModels,
+  downloadUrl,
+  isBackendConfigured,
+  repairRecording,
+  uploadFile,
+  type RecordingRepair,
+  type RepairModelStatus,
+} from "@/services/api";
 
 const MODELS = [
   {
@@ -46,6 +57,9 @@ const MODELS = [
   },
 ];
 
+/** The trained endpoint analyses at most this much audio (server MAX_SECONDS). */
+const TRAINED_MAX_SECONDS = 180;
+
 function formatDb(value: number): string {
   if (!Number.isFinite(value) || value <= -120) return "silent";
   return `${value.toFixed(1)} dB`;
@@ -61,6 +75,38 @@ function formatTime(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+/** Describe what the backend's trained chain actually ran, in UI terms. */
+function planFromRepair(repair: RecordingRepair): CleanPlan {
+  const steps: CleanStep[] = [];
+  if (repair.applied.includes("denoise")) {
+    steps.push({
+      key: "denoise",
+      label: "Denoise (trained U-Net mask)",
+      detail: `The network estimates the signal-to-noise ratio at ${repair.model.snr_in.toFixed(
+        1,
+      )} dB before and ${repair.model.snr_out.toFixed(1)} dB after.`,
+    });
+  }
+  if (repair.applied.includes("declip")) {
+    steps.push({
+      key: "declip",
+      label: "Declip (trained time-domain U-Net)",
+      detail: `Clipped fraction ${(repair.model.clip_in * 100).toFixed(2)}% \u2192 ${(
+        repair.model.clip_out * 100
+      ).toFixed(2)}% by the model's own estimate.`,
+    });
+  }
+  steps.push({
+    key: "normalize",
+    label: "Peak match",
+    detail: "The render is scaled back to the level the file arrived with, never louder.",
+  });
+  return {
+    steps,
+    skipped: ["Room echo is out of scope: these networks are trained for noise and clipping."],
+  };
 }
 
 /** Peak-envelope waveform. Peaks are computed once per audio object. */
@@ -172,8 +218,29 @@ export default function CleanPage() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ fraction: number; label: string } | null>(null);
   const [error, setError] = useState("");
+  // Opt-in backend path: the trained models replace the DSP chain for this run.
+  const [trained, setTrained] = useState(false);
+  const [trainedStatus, setTrainedStatus] = useState<RepairModelStatus | null>(null);
+  const [modelRepair, setModelRepair] = useState<RecordingRepair | null>(null);
+  const trainedReady = trainedStatus === "ready";
 
   const urlsRef = useRef<string[]>([]);
+  const uploadRef = useRef<{ file: File; path: string } | null>(null);
+
+  useEffect(() => {
+    if (!isBackendConfigured) return;
+    let cancelled = false;
+    checkRepairModels()
+      .then((status) => {
+        if (!cancelled) setTrainedStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setTrainedStatus("unreachable");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const trackUrl = useCallback((url: string) => {
     urlsRef.current.push(url);
@@ -200,9 +267,11 @@ export default function CleanPage() {
     setOriginal(null);
     setDiagnosis(null);
     setResult(null);
+    setModelRepair(null);
     setProgress(null);
     setError("");
     setView("after");
+    uploadRef.current = null;
   }, [clearUrls]);
 
   const handleFile = useCallback(
@@ -210,7 +279,9 @@ export default function CleanPage() {
       clearUrls();
       setError("");
       setResult(null);
+      setModelRepair(null);
       setProgress(null);
+      uploadRef.current = null;
       setBusy(true);
       try {
         const decoded = await decodeFile(picked);
@@ -228,14 +299,57 @@ export default function CleanPage() {
     [clearUrls, trackUrl],
   );
 
-  const handleRepair = useCallback(() => {
-    if (!original || !diagnosis || busy) return;
+  /** The trained path needs the file on the server; upload it once per pick. */
+  const ensureUploaded = useCallback(async (target: File): Promise<string> => {
+    if (uploadRef.current?.file === target) return uploadRef.current.path;
+    const uploaded = await uploadFile(target);
+    uploadRef.current = { file: target, path: uploaded.audio_path };
+    return uploaded.audio_path;
+  }, []);
+
+  const handleRepair = useCallback(async () => {
+    if (!original || !diagnosis || busy || !file) return;
+
+    const useTrained = trained && isBackendConfigured && trainedReady;
+    if (useTrained && durationOf(original) > TRAINED_MAX_SECONDS) {
+      setError(
+        `Trained repair handles up to ${TRAINED_MAX_SECONDS / 60} minutes per file. Trim the file, or switch off "Trained models" to repair locally.`,
+      );
+      return;
+    }
     setBusy(true);
     setError("");
+    setModelRepair(null);
     setProgress({ fraction: 0, label: "Starting" });
-    // Yield once so the progress bar paints before the CPU-bound chain starts.
-    window.setTimeout(() => {
-      try {
+
+    try {
+      if (useTrained) {
+        setProgress({ fraction: 0.1, label: "Uploading to the repair server" });
+        const audioPath = await ensureUploaded(file);
+
+        setProgress({ fraction: 0.25, label: "Running the trained denoiser" });
+        const repair = await repairRecording(audioPath);
+
+        setProgress({ fraction: 0.8, label: "Fetching the repaired render" });
+        const response = await fetch(downloadUrl(repair.download_key));
+        if (!response.ok) throw new Error("The server produced a render but it could not be downloaded.");
+        const blob = await response.blob();
+        const audio = await decodeFile(new File([blob], "repaired.wav", { type: "audio/wav" }));
+
+        const after = diagnose(audio);
+        setResult({
+          audio,
+          before: diagnosis,
+          after,
+          plan: planFromRepair(repair),
+          snrGainDb: after.snrDb - diagnosis.snrDb,
+        });
+        setModelRepair(repair);
+        setResultUrl(trackUrl(URL.createObjectURL(blob)));
+        setView("after");
+      } else {
+        // Yield once so the progress bar paints before the CPU-bound chain starts.
+        await new Promise((resolve) => window.setTimeout(resolve, 30));
         const plan = planClean(diagnosis);
         const repaired = applyCleanPlan(original, diagnosis, plan, (fraction, label) => {
           setProgress({ fraction, label });
@@ -244,14 +358,19 @@ export default function CleanPage() {
         setResult(repaired);
         setResultUrl(trackUrl(URL.createObjectURL(blob)));
         setView("after");
-      } catch (e: unknown) {
-        setError(e instanceof Error ? e.message : "The repair failed.");
-      } finally {
-        setProgress(null);
-        setBusy(false);
       }
-    }, 30);
-  }, [original, diagnosis, busy, trackUrl]);
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : "The repair failed.";
+      setError(
+        useTrained
+          ? `${message} Switch off "Trained models" to repair locally with DSP.`
+          : message,
+      );
+    } finally {
+      setProgress(null);
+      setBusy(false);
+    }
+  }, [original, diagnosis, busy, file, trained, trainedReady, ensureUploaded, trackUrl]);
 
   const handleDownload = useCallback(() => {
     if (!result || !file) return;
@@ -266,7 +385,17 @@ export default function CleanPage() {
     window.setTimeout(() => URL.revokeObjectURL(url), 2000);
   }, [result, file]);
 
-  const plan = diagnosis ? planClean(diagnosis) : null;
+  const localPlan = diagnosis ? planClean(diagnosis) : null;
+  const plan = result?.plan ?? localPlan;
+  const tooLongForTrained = Boolean(original && durationOf(original) > TRAINED_MAX_SECONDS);
+  const useTrained = trained && isBackendConfigured && trainedReady && !tooLongForTrained;
+  const trainedNote = tooLongForTrained
+    ? `Trained repair handles up to ${TRAINED_MAX_SECONDS / 60} minutes per file; this one is longer, so local DSP stays in charge.`
+    : trainedStatus === "missing"
+      ? "The backend is up but its trained checkpoints are not installed, so repair stays on the local DSP chain."
+      : trainedStatus === "unreachable"
+        ? "The backend is not reachable right now, so repair stays on the local DSP chain."
+        : null;
   const shown = view === "after" && result ? result.audio : original;
   const shownUrl = view === "after" && resultUrl ? resultUrl : originalUrl;
   const changed = Boolean(result);
@@ -288,7 +417,10 @@ export default function CleanPage() {
                 </h1>
                 <p className="mt-1 max-w-2xl text-[0.9375rem] text-white/55">
                   Audelle measures the file first, names what is actually wrong, and repairs only the
-                  faults it found. Everything runs on your device.
+                  faults it found.{" "}
+                  {useTrained
+                    ? "The trained models run on the Audelle backend for this file; the diagnosis below stays on your device."
+                    : "Everything runs on your device."}
                 </p>
               </div>
               {file && (
@@ -440,7 +572,11 @@ export default function CleanPage() {
                           Repair chain
                         </h2>
                         <span className="font-mono text-[0.58rem] uppercase tracking-[0.14em] text-white/30">
-                          chosen from this file&apos;s measurements
+                          {modelRepair
+                            ? "what the trained models ran"
+                            : useTrained
+                              ? "trained models will run on the backend"
+                              : "chosen from this file's measurements"}
                         </span>
                       </div>
                       <ol className="space-y-2">
@@ -468,18 +604,46 @@ export default function CleanPage() {
 
                       <div className="mt-4 flex flex-wrap items-center gap-2">
                         <button
-                          onClick={handleRepair}
+                          onClick={() => void handleRepair()}
                           disabled={busy}
                           className="rounded-none bg-[#f2f1ec] px-5 py-2.5 text-sm font-semibold text-black transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           {busy ? "Repairing…" : changed ? "Repair again" : "Repair this file"}
                         </button>
+                        {isBackendConfigured && (
+                          <label
+                            className={`flex items-center gap-2 border border-white/12 px-3 py-2 text-xs transition-colors ${
+                              trainedReady
+                                ? "cursor-pointer text-white/70 hover:border-white/30"
+                                : "cursor-not-allowed text-white/35"
+                            }`}
+                            title={
+                              trainedReady
+                                ? "Denoise and declip with the trained neural networks on the backend"
+                                : trainedStatus === "missing"
+                                  ? "The backend is reachable but its trained checkpoints are not installed."
+                                  : "The backend is not reachable, so the trained path is unavailable."
+                            }
+                          >
+                            <input
+                              type="checkbox"
+                              checked={trained && trainedReady && !tooLongForTrained}
+                              disabled={!trainedReady || busy || tooLongForTrained}
+                              onChange={(event) => setTrained(event.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#f2f1ec]"
+                            />
+                            Trained models
+                          </label>
+                        )}
                         {changed && (
                           <span className="text-[0.8125rem] text-white/45">
                             {plan.steps.map((step) => step.label).join(" → ")}
                           </span>
                         )}
                       </div>
+                      {isBackendConfigured && trainedNote && (
+                        <p className="mt-2 text-[0.72rem] leading-snug text-white/35">{trainedNote}</p>
+                      )}
 
                       {progress && (
                         <div className="mt-3">
@@ -523,6 +687,34 @@ export default function CleanPage() {
                     </section>
                   )}
 
+                  {modelRepair && (
+                    <section className="border border-white/10 bg-white/[0.02] p-4">
+                      <h2 className="mb-2 font-mono text-[0.62rem] uppercase tracking-[0.18em] text-white/45">
+                        Trained model numbers
+                      </h2>
+                      <Metric
+                        label="SNR (model estimate)"
+                        before={`${modelRepair.model.snr_in.toFixed(1)} dB`}
+                        after={`${modelRepair.model.snr_out.toFixed(1)} dB`}
+                      />
+                      <Metric
+                        label="Clipped fraction (model estimate)"
+                        before={formatPercent(modelRepair.model.clip_in * 100)}
+                        after={formatPercent(modelRepair.model.clip_out * 100)}
+                      />
+                      <Metric
+                        label="Peak"
+                        before={formatDb(modelRepair.before.peak_db)}
+                        after={formatDb(modelRepair.after.peak_db)}
+                      />
+                      <p className="mt-3 text-[0.75rem] leading-snug text-white/35">
+                        Mono 16 kHz, {modelRepair.seconds.toFixed(1)} s
+                        {modelRepair.source.truncated ? " (first 180 s analysed)" : ""}. Applied:{" "}
+                        {modelRepair.applied.join(" → ")}.
+                      </p>
+                    </section>
+                  )}
+
                   {error && <p className="text-sm text-red-400">{error}</p>}
                 </div>
 
@@ -545,19 +737,27 @@ export default function CleanPage() {
                     <ul className="mt-2 space-y-1.5 text-[0.8125rem] text-white/55">
                       <li className="flex justify-between gap-2">
                         <span>Diagnosis</span>
-                        <span className="font-mono text-[0.7rem] text-white/40">signal processing</span>
+                        <span className="font-mono text-[0.7rem] text-white/40">
+                          {modelRepair ? "trained regressor" : "signal processing"}
+                        </span>
                       </li>
                       <li className="flex justify-between gap-2">
                         <span>Declip</span>
-                        <span className="font-mono text-[0.7rem] text-white/40">Hermite</span>
+                        <span className="font-mono text-[0.7rem] text-white/40">
+                          {modelRepair?.applied.includes("declip") ? "trained U-Net" : "Hermite"}
+                        </span>
                       </li>
                       <li className="flex justify-between gap-2">
                         <span>Denoise</span>
-                        <span className="font-mono text-[0.7rem] text-white/40">spectral gate</span>
+                        <span className="font-mono text-[0.7rem] text-white/40">
+                          {modelRepair ? "trained U-Net mask" : "spectral gate"}
+                        </span>
                       </li>
                       <li className="flex justify-between gap-2">
                         <span>Normalise</span>
-                        <span className="font-mono text-[0.7rem] text-white/40">peak, {TARGET_PEAK_DB} dBFS</span>
+                        <span className="font-mono text-[0.7rem] text-white/40">
+                          {modelRepair ? "peak match" : `peak, ${TARGET_PEAK_DB} dBFS`}
+                        </span>
                       </li>
                     </ul>
                   </section>
@@ -573,9 +773,10 @@ export default function CleanPage() {
                 the trained version.
               </h2>
               <p className="mt-3 max-w-2xl text-[0.9375rem] leading-relaxed text-white/55">
-                This page runs a signal-processing baseline that works offline. Alongside it, we are
-                training four small models from scratch on VoiceBank-DEMAND and evaluating each one
-                against this baseline, so the comparison is measured rather than claimed.
+                This page runs a signal-processing baseline that works offline. Alongside it, four
+                small models were trained from scratch on VoiceBank-DEMAND and measured against this
+                baseline. Switch on &ldquo;Trained models&rdquo; above to repair with the diagnoser,
+                denoiser and declipper on the Audelle backend.
               </p>
 
               <div className="mt-6 overflow-x-auto">

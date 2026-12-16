@@ -351,3 +351,85 @@ export async function getCatalog(): Promise<CatalogResponse> {
   if (!res.ok) throw new Error("Failed to get catalog");
   return res.json();
 }
+
+// --- Trained "Fix my recording" models -------------------------------------
+//
+// These are optional: the Clean page repairs with local DSP and only calls
+// them when the user opts in and a backend is configured.
+
+export interface RecordingLevels {
+  duration_seconds: number;
+  peak_db: number;
+  rms_db: number;
+  clipped_percent: number;
+}
+
+export interface RecordingSourceInfo {
+  source_sample_rate: number;
+  channels: number;
+  resampled: boolean;
+  truncated: boolean;
+  seconds: number;
+}
+
+export interface RecordingDiagnosis {
+  model: { snr_db: number; clipped_fraction: number };
+  measured: RecordingLevels;
+  source: RecordingSourceInfo;
+  sample_rate: number;
+}
+
+export interface RecordingRepair {
+  sample_rate: number;
+  seconds: number;
+  source: RecordingSourceInfo;
+  applied: string[];
+  model: { snr_in: number; clip_in: number; snr_out: number; clip_out: number };
+  before: RecordingLevels;
+  after: RecordingLevels;
+  output_path: string;
+  download_key: string;
+}
+
+/** Whether the backend can run the trained repair, and why not when it can't. */
+export type RepairModelStatus = "ready" | "missing" | "unreachable";
+
+export async function checkRepairModels(): Promise<RepairModelStatus> {
+  try {
+    const res = await fetch(`${API_BASE}/api/ml/repair/status`);
+    if (!res.ok) return "missing";
+    const j = await res.json();
+    return j.trained_models ? "ready" : "missing";
+  } catch {
+    return "unreachable";
+  }
+}
+
+export async function diagnoseRecording(audioPath: string): Promise<RecordingDiagnosis> {
+  const res = await fetch(`${API_BASE}/api/ml/diagnose`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ audio_path: audioPath }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || "Trained diagnosis failed");
+  }
+  return res.json();
+}
+
+export async function repairRecording(
+  audioPath: string,
+  declip: boolean | null = null,
+): Promise<RecordingRepair> {
+  const res = await fetch(`${API_BASE}/api/ml/repair`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ audio_path: audioPath, declip }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || "Trained repair failed");
+  }
+  return res.json();
+}

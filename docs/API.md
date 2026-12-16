@@ -37,6 +37,9 @@ None. There is no account system and no billing. Abuse protection is:
 | POST | `/api/ml/diarize` | `{audio_path}` | speaker turns |
 | POST | `/api/ml/optimize` | `{audio_path, ...}` | measured mix advice |
 | POST | `/api/ml/inpaint` | `{audio_path, start, end}` | repaired audio |
+| GET | `/api/ml/repair/status` | — | whether the trained repair checkpoints are installed |
+| POST | `/api/ml/diagnose` | `{audio_path}` | trained SNR (dB) + clipped fraction, plus raw levels |
+| POST | `/api/ml/repair` | `{audio_path, declip?}` | trained denoise/declip render, `download_key`, before/after numbers |
 | POST | `/api/lab/tweak` | `{audio_path, eq, pitch, speed, gain, reverb}` | rendered WAV |
 | POST | `/api/lab/suggest` | `{audio_path}` | measured preset suggestion |
 | POST | `/api/export/zip` | `{paths}` | ZIP of stems/exports |

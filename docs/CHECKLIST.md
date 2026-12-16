@@ -75,6 +75,24 @@ Status legend: `[ ]` todo · `[~]` in progress · `[x]` done and measured · `[-
       `AUDIDELLE_CORS_ORIGINS`. The backend is **not deployed yet**; the
       guide requires a host account and persistent volume.
 
+- [x] **Click / clank removal (`server/ml/declick.py`)** — transient repair
+      for piano key clatter, knocks, clicks and crackle: detects high-band
+      bursts over their local median, caps those frames per bin at the
+      surrounding non-transient level, keeps sustained harmonics. Prompt
+      routing fixed so "remove the clickity clanking sound" maps to
+      `polish` with `declick: true` only (no reverb, no normalize, no
+      denoise unless asked). Measured on a 76.6 s piano recording: 550
+      transients, >4 kHz band −29.8 → −36.5 dB, tone band −0.17 dB,
+      duration and peak unchanged. 10 new tests (7 declick + 3 speed parser).
+- [x] **Trained repair models** — the term-project networks (diagnoser,
+      denoiser, declipper) live in `server/ml/repair/`, with checkpoints in
+      `server/ml/models/repair/`, served by `GET /api/ml/repair/status`,
+      `POST /api/ml/diagnose` and `POST /api/ml/repair`. `/features/clean`
+      uses them behind a "Trained models" switch and keeps the local DSP chain
+      as the default and the fallback. Verified end-to-end on a 4 s noisy,
+      clipped clip: model SNR **9.1 → 16.2 dB**, clipped fraction
+      **3.46% → 0.04%**, no console errors.
+
 ## Queue
 
 - [~] **#4 Speaker diarization → real podcast tools**

@@ -82,6 +82,13 @@ def execute_plan(audio_path: str, plan: PromptPlan) -> dict[str, Any]:
     elif plan.intent == Intent.POLISH:
         p = plan.params
         steps = []
+        if p.get("declick"):
+            from server.ml.declick import declick_transients
+
+            strength = float(p.get("declick_strength", 1.0))
+            y, declick_meta = declick_transients(y, sr, strength=strength)
+            metadata.update(declick_meta)
+            steps.append(f"click / clank removal ({int(declick_meta.get('declick_events', 0))} transients)")
         if p.get("denoise", True):
             strength = float(p.get("denoise_strength", 1.0))
             y = _spectral_subtract(y, sr, strength=strength, floor=0.08)

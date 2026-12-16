@@ -770,8 +770,34 @@ def extract_style(prompt: str) -> str | None:
     return None
 
 
+# Transient mechanical noise words: clicks, clanks, knocks, crackle. These are
+# impulsive bursts, not stationary hiss, and need declarative declick repair.
+_DECLICK_RE = re.compile(
+    r"\b(clicks?|clicking|clickity|clickety|clanks?|clanking|clack|clacks|clacking|"
+    r"clatter|knocks?|knocking|crackle|crackles|crackling|pops?|popping|"
+    r"ticks?|ticking|thumps?|thumping|declick|de-click)\b"
+)
+
+
 def classify_intent(prompt: str) -> Intent:
     lower = normalize_prompt(prompt)
+
+    # --- transient clicks / clanks / knocks -----------------------------------
+    # "remove the clickity clanking sound" is transient noise removal, not
+    # voice clarity: it used to land in ENHANCE_VOCALS with denoise off and
+    # changed nothing. A named time range still goes to inpainting.
+    _declick_word = bool(_DECLICK_RE.search(lower))
+    _remove_verb = bool(re.search(
+        r"\b(remove|delete|drop|get rid of|cut|kill|clean|clear|fix|without|less|"
+        r"reduce|no more|declick|de-click)\b",
+        lower,
+    ))
+    if _declick_word and (_remove_verb or "declick" in lower):
+        if not re.search(r"\b(paint|inpaint|replace)\b", lower):
+            t_start, _t_end = extract_time_range(prompt)
+            if t_start is not None:
+                return Intent.PAINT
+            return Intent.POLISH
 
     # --- multi-effect polish -------------------------------------------------
     # "clean up the recording, add a little reverb, adjust the volume and
@@ -1081,6 +1107,12 @@ def regex_plan_from_prompt(prompt: str) -> PromptPlan:
         polish_word = bool(re.search(r"\b(perfect|polish|radio[- ]ready|release[- ]ready|master(?:ing)?)\b", lower))
         params["denoise"] = bool(clean_word or polish_word or not (wants_reverb or wants_level))
         params["denoise_strength"] = 1.5 if re.search(r"\b(strong|heavy|aggressive|very noisy)\b", lower) else 1.0
+        declick_requested = bool(_DECLICK_RE.search(lower))
+        params["declick"] = declick_requested
+        if declick_requested:
+            params["declick_strength"] = (
+                1.5 if re.search(r"\b(strong|heavy|aggressive|very|loud)\b", lower) else 1.0
+            )
         if wants_reverb:
             little = bool(re.search(r"\b(a little|light|subtle|slight|hint)\b", lower))
             big = bool(re.search(r"\b(lots?|heavy|big|huge|wash|cathedral|hall)\b", lower))
@@ -1090,6 +1122,13 @@ def regex_plan_from_prompt(prompt: str) -> PromptPlan:
             params["reverb_mix"] = 0.0
             params["reverb_seconds"] = 0.0
         params["normalize"] = bool(wants_level or polish_word)
+        if declick_requested and not wants_reverb and not wants_level and not polish_word:
+            # Click / clank removal is a repair, not a remaster: keep reverb,
+            # normalisation and extra denoise off unless the prompt asks.
+            params["denoise"] = bool(clean_word)
+            params["reverb_mix"] = 0.0
+            params["reverb_seconds"] = 0.0
+            params["normalize"] = False
 
     if intent == Intent.FADE:
         lower = normalize_prompt(prompt)
@@ -1142,23 +1181,41 @@ def regex_plan_from_prompt(prompt: str) -> PromptPlan:
         factor = 1.0
         explicit_factor = False
         vague_factor = 1.0
+        # Explicit forms first: "2x faster", "speed up 1.05x", "1.5 times",
+        # then bare "1.05x", then the direction-only fallbacks.
         m = re.search(r"(\d+(?:\.\d+)?)\s*(?:x|times)\s*(?:as\s*)?(fast|faster|slow|slower)", lower)
         if m:
             num = float(m.group(1))
             factor = num if m.group(2).startswith("fast") else 1 / num
             explicit_factor = True
-        elif re.search(r"\b(twice|double|2x|2x fast)\b", lower):
+        if not explicit_factor:
+            # "speed (up/down) (to/by) 1.05x" — the number follows the verb.
+            m = re.search(r"\bspeed\b[^0-9]{0,12}(\d+(?:\.\d+)?)\s*(?:x|times)?\b", lower)
+            if m and float(m.group(1)) > 0:
+                factor = float(m.group(1))
+                explicit_factor = True
+        if not explicit_factor:
+            # Bare multiplier: "1.05x", "1.5 times".
+            m = re.search(r"(\d+(?:\.\d+)?)\s*(?:x|times)\b", lower)
+            if m and float(m.group(1)) > 0:
+                factor = float(m.group(1))
+                explicit_factor = True
+        if not explicit_factor and re.search(r"\b(twice|double)\b", lower):
             factor = 2.0
             explicit_factor = True
-        elif re.search(r"\b(half|slow|slower|slow ?down|speed ?down)\b", lower):
-            vague_factor = 0.75
-        elif re.search(r"\b(fast|faster|speed ?up)\b", lower):
-            vague_factor = 1.5
-        elif re.search(r"\bspeed\b", lower):
-            vague_factor = 1.5
+        if not explicit_factor and re.search(r"\bhalf\b", lower):
+            factor = 0.5
+            explicit_factor = True
+        if not explicit_factor:
+            if re.search(r"\b(slow|slower|slow ?down|speed ?down)\b", lower):
+                vague_factor = 0.75
+            elif re.search(r"\b(fast|faster|speed ?up)\b", lower):
+                vague_factor = 1.5
+            elif re.search(r"\bspeed\b", lower):
+                vague_factor = 1.5
         mentions_tempo = "bpm" in lower or "tempo" in lower
         if explicit_factor:
-            params["speed_factor"] = factor
+            params["speed_factor"] = min(4.0, max(0.25, factor))
         elif target_bpm:
             # exact BPM wins — vague direction words add no stretch
             pass
